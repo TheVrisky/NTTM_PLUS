@@ -18,6 +18,7 @@ import requests
 
 from .config import BrowserConfig
 from .session_manager import SessionManager
+from .gh_quota import translate_github_error
 from .crypto import (
     encrypt_bytes,
     decrypt_bytes,
@@ -435,7 +436,10 @@ class GitHubTransport:
                 if resp.status_code in (200, 201):
                     return True, ""
                 if attempt == max_retries:
-                    return False, f"HTTP {resp.status_code}: {resp.text}"
+                    # Phase 3B: smart Persian error (rate limit reset time, billing, scopes)
+                    return False, translate_github_error(
+                        resp.status_code, resp.text, dict(resp.headers), context="آپلود پاکت درخواست"
+                    )
             except (
                 requests.exceptions.Timeout,
                 requests.exceptions.SSLError,
@@ -463,9 +467,12 @@ class GitHubTransport:
             resp = requests.post(url, headers=self._get_headers(), json=payload, timeout=(15, 30))
             if resp.status_code in (200, 204):
                 return True, ""
-            return False, f"HTTP {resp.status_code}: {resp.text}"
+            # Phase 3B: smart Persian error (disabled workflow, billing, rate limits)
+            return False, translate_github_error(
+                resp.status_code, resp.text, dict(resp.headers), context="اجرای رانر"
+            )
         except Exception as e:
-            return False, str(e)
+            return False, f"خطای شبکه در اجرای رانر: {str(e)}"
 
     def is_daemon_alive(self) -> bool:
         """Checks if a daemon worker workflow is currently active or queued."""
@@ -519,7 +526,10 @@ class GitHubTransport:
             resp = requests.post(url, headers=self._get_headers(), json=payload, timeout=20)
             if resp.status_code in (200, 204):
                 return True, "دستور اجرای رانر دائمی ارسال شد."
-            return False, f"HTTP {resp.status_code}: {resp.text}"
+            # Phase 3B: smart Persian error
+            return False, translate_github_error(
+                resp.status_code, resp.text, dict(resp.headers), context="راه‌اندازی رانر دائمی"
+            )
         except Exception as e:
             return False, str(e)
 
@@ -588,6 +598,18 @@ class GitHubTransport:
                 elif resp.status_code == 404:
                     elapsed = int(time.time() - start_time)
                     status_cb(f"در انتظار آماده‌سازی رانر گیت‌هاب... ({elapsed}s)")
+                elif resp.status_code in (403, 429):
+                    # Phase 3B: bail out early when the API budget is spent
+                    # — retrying until timeout would only waste minutes.
+                    try:
+                        remaining = int(float(resp.headers.get("X-RateLimit-Remaining", "1")))
+                    except (TypeError, ValueError):
+                        remaining = 1
+                    if remaining <= 0:
+                        return None, translate_github_error(
+                            resp.status_code, resp.text, dict(resp.headers), context="انتظار برای پاسخ رانر"
+                        )
+                    logger.debug(f"Poll status: {resp.status_code}")
                 else:
                     logger.debug(f"Poll status: {resp.status_code}")
             except Exception as e:
