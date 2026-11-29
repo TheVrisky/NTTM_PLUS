@@ -200,6 +200,23 @@ class WebviewApiBridge:
             "supported": True,
         }
 
+    # ---------------- Quota & error management (Phase 3B) ----------------
+
+    def get_quota_status(self, force: bool = False) -> Dict[str, Any]:
+        """
+        GitHub Actions usage snapshot for the status-bar chip and the
+        Settings quota section (billing minutes best-effort, API rate
+        budget, daemon runtime vs the 5.5h cap, runs today).
+        """
+        monitor = getattr(self._ui, "quota_monitor", None)
+        if monitor is None:
+            return {"supported": False}
+        try:
+            return monitor.get_status(force=bool(force))
+        except Exception as e:
+            logger.error(f"Quota status error: {e}")
+            return {"supported": False, "error": str(e)}
+
     def toggle_daemon(self, enable: Optional[bool] = None) -> Dict[str, Any]:
         transport = self._ui.transport
         if not hasattr(transport, "is_daemon_alive"):
