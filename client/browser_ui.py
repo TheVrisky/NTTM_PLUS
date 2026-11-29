@@ -15,6 +15,7 @@ import webview
 
 from .config import BrowserConfig
 from .session_manager import SessionManager
+from .gh_quota import ActionsQuotaMonitor
 from .storage_db import StorageDB, get_storage_db
 from .transport import FetchResult, GitHubTransport
 from .ui_server import LocalAssetHandler
@@ -30,6 +31,151 @@ __all__ = [
 ]
 
 logger = logging.getLogger("BrowserUI")
+
+
+# ---------------------------------------------------------------------------
+# Phase 3B: Actions quota & error management patch
+# ---------------------------------------------------------------------------
+# Injected after the Phase 2 engine patch. Adds:
+#   1) A live Actions-quota chip in the status bar (minutes, API budget,
+#      daemon runtime vs the 5.5h cap) — GitHub engine only.
+#   2) A "GitHub Actions Quota" section in the Settings modal with refresh.
+#   3) A one-shot low-minutes warning toast.
+_PHASE3B_QUOTA_PATCH = """
+<script>
+/* NTTM_PLUS Phase 3B patch: Actions quota chip + settings section (injected by browser_ui.py) */
+(function () {
+  function ready(fn) {
+    if (document.readyState !== 'loading') { fn(); }
+    else { document.addEventListener('DOMContentLoaded', fn); }
+  }
+
+  function fmtMin(m) {
+    if (m === null || m === undefined) return '—';
+    var h = Math.floor(m / 60), r = m % 60;
+    return (h > 0 ? h + ' ساعت و ' : '') + r + ' دقیقه';
+  }
+
+  ready(function () {
+    var api = window.pywebview && window.pywebview.api;
+    var lowWarned = false;
+
+    // ---- 1) Quota chip in the status bar ------------------------------
+    var bar = document.querySelector('.status-bar');
+    if (bar && !document.getElementById('quota-chip')) {
+      var chip = document.createElement('div');
+      chip.id = 'quota-chip';
+      chip.style.cssText = 'display:flex;align-items:center;gap:6px;font-size:11px;color:#9ca3af;margin-right:14px;cursor:pointer;';
+      chip.title = 'وضعیت سهمیه گیت‌هاب — کلیک: تازه‌سازی';
+      chip.innerHTML =
+        '<span id="quota-dot" style="width:8px;height:8px;border-radius:50%;background:#555;display:inline-block;"></span>' +
+        '<span id="quota-text">Actions: ...</span>';
+      chip.onclick = function () {
+        if (api && api.get_quota_status) {
+          api.get_quota_status(true).then(applyQuota).catch(function () {});
+        }
+      };
+      // engine badge is inserted first by the Phase 2 patch; put chip after it
+      var eng = document.getElementById('engine-badge');
+      if (eng && eng.nextSibling) bar.insertBefore(chip, eng.nextSibling);
+      else bar.appendChild(chip);
+    }
+
+    function applyQuota(st) {
+      var chip = document.getElementById('quota-chip');
+      var dot = document.getElementById('quota-dot');
+      var txt = document.getElementById('quota-text');
+      if (!chip || !st) return;
+      if (!st.supported) { chip.style.display = 'none'; return; }
+      chip.style.display = 'flex';
+
+      var parts = [];
+      var color = '#22c55e';
+      var b = st.billing;
+      if (b && b.minutes_included) {
+        parts.push('دقایق: ' + b.minutes_used + '/' + b.minutes_included);
+        if (b.minutes_left !== null && b.minutes_left <= b.minutes_included * 0.1) color = '#ef4444';
+        else if (b.minutes_left !== null && b.minutes_left <= b.minutes_included * 0.25) color = '#f59e0b';
+      }
+      var d = st.daemon || {};
+      if (d.active && d.remaining_min !== null) {
+        parts.push('دیمون: ' + fmtMin(d.remaining_min) + ' مانده');
+        if (d.remaining_min <= 30) color = '#ef4444';
+      }
+      var r = st.api_rate || {};
+      if (r.available) {
+        parts.push('API: ' + r.remaining + '/' + r.limit);
+        if (r.remaining < 100) color = '#ef4444';
+        else if (r.remaining < 500 && color === '#22c55e') color = '#f59e0b';
+      }
+      if (dot) dot.style.background = color;
+      if (txt) txt.textContent = parts.length ? parts.join(' | ') : 'Actions: فعال';
+
+      // one-shot low-minutes warning
+      if (st.low_warning && !lowWarned && window.shellApp && window.shellApp.showToast) {
+        lowWarned = true;
+        window.shellApp.showToast('هشدار: دقایق Actions حساب شما رو به اتمام است (<10٪ باقی‌مانده).', true, false);
+      }
+
+      // mirror into settings section if open
+      fillSettingsQuota(st);
+    }
+
+    // ---- 2) Quota section inside Settings modal ------------------------
+    var modal = document.querySelector('#settings-modal .modal');
+    if (modal && !document.getElementById('quota-section')) {
+      var actions = modal.querySelector('.modal-actions');
+      var sec = document.createElement('div');
+      sec.id = 'quota-section';
+      sec.innerHTML =
+        '<h2 style="margin-top:20px;">سهمیه GitHub Actions</h2>' +
+        '<div id="quota-body" style="font-size:12.5px;line-height:2;color:#9ca3af;">در حال دریافت...</div>' +
+        '<div style="text-align:left;margin-top:8px;">' +
+        '<button type="button" class="btn-modal-cancel" id="quota-refresh">تازه‌سازی وضعیت سهمیه</button></div>';
+      if (actions) { modal.insertBefore(sec, actions); } else { modal.appendChild(sec); }
+      document.getElementById('quota-refresh').addEventListener('click', function () {
+        var body = document.getElementById('quota-body');
+        if (body) body.textContent = 'در حال دریافت...';
+        if (api && api.get_quota_status) {
+          api.get_quota_status(true).then(applyQuota).catch(function () {});
+        }
+      });
+    }
+
+    function fillSettingsQuota(st) {
+      var body = document.getElementById('quota-body');
+      if (!body || !st || !st.supported) return;
+      var rows = [];
+      var b = st.billing;
+      if (b && b.minutes_included) {
+        rows.push('<b>دقایق ماهانه Actions:</b> ' + b.minutes_used + ' از ' + b.minutes_included + ' دقیقه مصرف شده' + (b.minutes_left !== null ? ' (باقی‌مانده: ' + b.minutes_left + ')' : ''));
+      } else {
+        rows.push('<b>دقایق ماهانه Actions:</b> برای نمایش، توکن PAT باید scope «user» داشته باشد (مخازن عمومی محدودیت دقایق ندارند).');
+      }
+      var r = st.api_rate || {};
+      if (r.available) {
+        rows.push('<b>سهمیه API:</b> ' + r.remaining + ' از ' + r.limit + ' باقی مانده (ریست: ~' + r.reset_in_min + ' دقیقه)');
+      }
+      var d = st.daemon || {};
+      rows.push('<b>رانر دائمی (Daemon):</b> ' + (d.active
+        ? ('فعال — ' + fmtMin(d.elapsed_min) + ' اجرا شده، حدود ' + fmtMin(d.remaining_min) + ' تا سقف ۵.۵ ساعت')
+        : 'غیرفعال'));
+      rows.push('<b>اجراهای Daemon امروز:</b> ' + (d.runs_today || 0));
+      body.innerHTML = rows.map(function (x) { return '<div>• ' + x + '</div>'; }).join('');
+    }
+
+    // ---- 3) Poll once, then every 60 seconds ---------------------------
+    function poll() {
+      if (api && api.get_quota_status) {
+        api.get_quota_status(false).then(applyQuota).catch(function () {});
+      }
+    }
+    poll();
+    setInterval(poll, 60000);
+  });
+})();
+</script>
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -178,6 +324,9 @@ class OfflineBrowserUI:
         self.current_delay_seconds: int = 0
         self.current_scroll_steps: int = 0
 
+        # Phase 3B: GitHub Actions quota monitor (cached, thread-safe)
+        self.quota_monitor = ActionsQuotaMonitor(self.config)
+
     def push_js_event(self, js_code: str):
         with self._js_events_lock:
             self._js_events.append(js_code)
@@ -266,7 +415,7 @@ class OfflineBrowserUI:
             self.current_scroll_steps = max(0, int(steps or 0))
         except Exception:
             self.current_scroll_steps = 0
-        logger.info(f"Custom scroll steps set to {self.current_scroll_steps} in Python UI state.")
+        logger.info(f"Custom scroll steps set to {self.current_scroll_steps}s in Python UI state.")
 
     def get_and_consume_scroll(self, param_scroll: Any = 0) -> int:
         """Returns the scroll steps and resets it back to 0."""
@@ -416,7 +565,7 @@ class OfflineBrowserUI:
 
     def _handle_fetch_result(self, result: FetchResult, requested_url: str, tab_id: str = ""):
         if not result.success:
-            self._notify_ui(f"Error: {result.error_message}", is_error=True)
+            self._notify_ui(f"خطا: {result.error_message}", is_error=True)
             return
 
         if result.response_type == "file":
@@ -594,6 +743,10 @@ class OfflineBrowserUI:
         idx = html.rfind("</body>")
         if idx != -1:
             html = html[:idx] + _PHASE2_ENGINE_PATCH + html[idx:]
+        # Phase 3B: inject the quota chip + settings quota section.
+        idx = html.rfind("</body>")
+        if idx != -1:
+            html = html[:idx] + _PHASE3B_QUOTA_PATCH + html[idx:]
         return html
 
     def _generate_start_page_html(self) -> str:

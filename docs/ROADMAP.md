@@ -35,8 +35,19 @@ NTTM_CDP_URL=http://127.0.0.1:9222 python main.py --engine local
 - [x] ذخیره موتور انتخابی در `config.json` (فیلد `engine`) — فلگ `--engine` همچنان override می‌کند
 - [x] گارد امن متدهای Daemon برای موتورهایی که رانر دائمی ندارند
 
-## فاز ۳ — گیت‌هاب به‌عنوان fallback
-- [ ] `GitHubTransport` فقط یکی از گزینه‌ها می‌ماند (کد موجود پشت اینترفیس فاز ۰)
+## فاز ۳ — پایداری مسیر گیت‌هاب (انجام شد)
+### ۳-الف — لایه Stealth مشترک رانر (merge شده با PR)
+- [x] ماژول `scripts/stealth_utils.mjs`: پروفایل مرورگر تصادفی و هم‌نسخه (UA مشتق از نسخه واقعی Chromium، ۶ رزولوشن دسکتاپ، ۴ اثر انگشت GPU، ۴ منطقه زمانی آمریکا، cores/deviceMemory تصادفی)
+- [x] ماسک کامل init-script: حذف `navigator.webdriver`، شبیه‌سازی `window.chrome.*`، plugins/languages جعلی، پچ WebGL (37445/37446)، permissions.query، userAgentData، outerWidth/outerHeight — همه fail-safe
+- [x] اتصال `remote_runner.mjs` و `daemon_runner.mjs` به لایه مشترک؛ حذف UA قدیمی `Chrome/124.0.0.0`
+- [x] یکپارچگی UA در image sweeper (خروجی `profileUserAgent()`)
+
+### ۳-ب — مدیریت هوشمند سهمیه و خطا (سمت کلاینت)
+- [x] ماژول `client/gh_quota.py`: مترجم خطای گیت‌هاب به پیام فارسی اقدام‌پذیر (۴۰۱ توکن منقضی، ۴۰۳ تفکیک‌شده: ریست سهمیه API با ساعت دقیق / اتمام دقایق Billing / scope ناکافی، ۴۰۴ دسترسی مخزن، ۴۲۲ workflow غیرفعال، ۵xx)
+- [x] `ActionsQuotaMonitor`: دقایق Billing (best-effort با scope user)، سهمیه API (`GET /rate_limit`)، وضعیت Daemon (اجرای امروز + زمان سپری‌شده/باقی‌مانده تا سقف ۵.۵ ساعت) با کش ۶۰ ثانیه‌ای و thread-safe
+- [x] `transport.py`: جایگزینی پیام‌های خام `HTTP xxx` در آپلود/dispatch/daemon؛ خروج زودهنگام از حلقه poll هنگام اتمام سهمیه API (به‌جای تایم‌اوت بی‌فایده)
+- [x] UI: چیپ وضعیت سهمیه در نوار وضعیت (رنگی: سبز/کهربایی/قرمز، کلیک = تازه‌سازی) + بخش «سهمیه GitHub Actions» در مودال تنظیمات + هشدار یک‌باره دقایق کم (<۱۰٪)
+- [x] پیام‌های خطای toast فارسی‌سازی شد (`خطا: ...`)
 
 ## بعداً (P3)
 پروکسی HTTP محلی، افزونه‌ی مرورگر، transportهای دیگر، مدیریت چند اکانت.
